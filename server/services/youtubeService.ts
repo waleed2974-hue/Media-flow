@@ -1,5 +1,5 @@
-import { MediaItem } from '../../src/types/media';
-import { parseISO8601Duration, formatDuration } from '../../src/utils/formatDuration';
+import type { MediaItem } from '../../src/types/media.js';
+import { parseISO8601Duration, formatDuration } from '../../src/utils/formatDuration.js';
 
 interface YouTubeSearchItem {
   id: {

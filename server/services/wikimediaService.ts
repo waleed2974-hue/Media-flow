@@ -1,4 +1,4 @@
-import { MediaItem } from '../../src/types/media';
+import type { MediaItem } from '../../src/types/media.js';
 
 interface WikiItem {
   pageid: number;

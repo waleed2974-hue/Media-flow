@@ -1,5 +1,5 @@
-import { MediaItem } from '../../src/types/media';
-import { formatDuration } from '../../src/utils/formatDuration';
+import type { MediaItem } from '../../src/types/media.js';
+import { formatDuration } from '../../src/utils/formatDuration.js';
 
 interface ArchiveDoc {
   identifier: string;

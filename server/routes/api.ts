@@ -1,9 +1,9 @@
 import { Router, Request, Response } from 'express';
 import { Readable } from 'stream';
-import { searchYouTube } from '../services/youtubeService';
-import { searchInternetArchive, resolveArchiveAudioFile } from '../services/archiveService';
-import { searchWikimediaAudio } from '../services/wikimediaService';
-import { MediaItem, SearchResponse } from '../../src/types/media';
+import { searchYouTube } from '../services/youtubeService.js';
+import { searchInternetArchive, resolveArchiveAudioFile } from '../services/archiveService.js';
+import { searchWikimediaAudio } from '../services/wikimediaService.js';
+import type { MediaItem, SearchResponse } from '../../src/types/media.js';
 
 const router = Router();
 
