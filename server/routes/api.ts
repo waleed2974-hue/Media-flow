@@ -7,20 +7,39 @@ import type { MediaItem, SearchResponse } from '../../src/types/media.js';
 
 const router = Router();
 
+/**
+ * Read the YouTube Data API key from the environment. Tolerates common
+ * dashboard mistakes: stray whitespace in the variable name, surrounding
+ * quotes or whitespace in the value, or "YOUTUBE_API_KEY=" pasted into the value.
+ */
+function getYouTubeApiKey(): string | undefined {
+  let raw = process.env.YOUTUBE_API_KEY;
+  if (!raw) {
+    const name = Object.keys(process.env).find(
+      (k) => k.trim().toUpperCase().replace(/[\s-]/g, '_') === 'YOUTUBE_API_KEY'
+    );
+    raw = name ? process.env[name] : undefined;
+  }
+  if (!raw) return undefined;
+  let key = raw.trim().replace(/^YOUTUBE_API_KEY\s*=\s*/i, '').replace(/^["']|["']$/g, '').trim();
+  if (!key || key === 'your_youtube_api_key_here') return undefined;
+  return key;
+}
+
 // Health check endpoint
 router.get('/health', (_req: Request, res: Response) => {
-  const ytKey = process.env.YOUTUBE_API_KEY;
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
-    youtubeConfigured: Boolean(ytKey && ytKey !== 'your_youtube_api_key_here'),
+    youtubeConfigured: Boolean(getYouTubeApiKey()),
+    // Names only (never values) of env vars that look like a YouTube key, to debug deployment config.
+    youtubeEnvNames: Object.keys(process.env).filter((k) => /you\s*tube/i.test(k)),
   });
 });
 
 // Config status for the UI
 router.get('/config-status', (_req: Request, res: Response) => {
-  const ytKey = process.env.YOUTUBE_API_KEY;
-  const isConfigured = Boolean(ytKey && ytKey !== 'your_youtube_api_key_here');
+  const isConfigured = Boolean(getYouTubeApiKey());
   res.json({
     youtubeConfigured: isConfigured,
     message: isConfigured
@@ -90,8 +109,8 @@ router.get('/search', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Search query parameter "q" is required.' });
   }
 
-  const ytKey = process.env.YOUTUBE_API_KEY;
-  const isYtConfigured = Boolean(ytKey && ytKey !== 'your_youtube_api_key_here');
+  const ytKey = getYouTubeApiKey();
+  const isYtConfigured = Boolean(ytKey);
 
   const combinedItems: MediaItem[] = [];
   let nextPageToken: string | undefined = undefined;
@@ -238,8 +257,8 @@ router.get('/search', async (req: Request, res: Response) => {
 // Curated & Trending discovery items
 router.get('/curated', async (req: Request, res: Response) => {
   const category = String(req.query.category || 'all').toLowerCase();
-  const ytKey = process.env.YOUTUBE_API_KEY;
-  const isYtConfigured = Boolean(ytKey && ytKey !== 'your_youtube_api_key_here');
+  const ytKey = getYouTubeApiKey();
+  const isYtConfigured = Boolean(ytKey);
 
   // Curated queries per category
   const queries: Record<string, string> = {
