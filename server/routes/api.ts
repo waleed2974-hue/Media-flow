@@ -20,6 +20,11 @@ function getYouTubeApiKey(): string | undefined {
     );
     raw = name ? process.env[name] : undefined;
   }
+  if (!raw) {
+    // Last resort: exactly one env var whose name mentions YouTube (e.g. "youtube").
+    const candidates = Object.keys(process.env).filter((k) => /you\s*tube/i.test(k) && process.env[k]?.trim());
+    raw = candidates.length === 1 ? process.env[candidates[0]] : undefined;
+  }
   if (!raw) return undefined;
   let key = raw.trim().replace(/^YOUTUBE_API_KEY\s*=\s*/i, '').replace(/^["']|["']$/g, '').trim();
   if (!key || key === 'your_youtube_api_key_here') return undefined;
