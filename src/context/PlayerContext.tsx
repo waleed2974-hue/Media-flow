@@ -80,6 +80,21 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const isYtApiReadyRef = useRef<boolean>(false);
   const currentMediaRef = useRef<MediaItem | null>(null);
   const handleTrackEndedRef = useRef<() => void>(() => {});
+  // Ordered list of audio sources for the current item and which one is active.
+  const audioSourcesRef = useRef<string[]>([]);
+  const audioSourceIndexRef = useRef<number>(0);
+  // True while the user intends media to be playing (used to recover from
+  // browser-initiated pauses when the tab is hidden / screen is locked).
+  const wantsPlaybackRef = useRef<boolean>(false);
+  const bgResumeAttemptsRef = useRef<number>(0);
+  // Latest control functions, used by long-lived callbacks (Media Session, YT events).
+  const controlsRef = useRef<{
+    resume: () => void;
+    pause: () => void;
+    nextTrack: () => void;
+    prevTrack: () => void;
+    seekTo: (s: number) => void;
+  } | null>(null);
 
   // Sync ref with state
   useEffect(() => {
@@ -94,7 +109,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // Initialize Audio element with fallback support
   useEffect(() => {
     const audio = new Audio();
-    audio.preload = 'metadata';
+    audio.preload = 'auto';
+    // Attach to the DOM and mark inline: mobile browsers (esp. iOS Safari) are
+    // more reliable about keeping an attached media element alive in background.
+    audio.setAttribute('playsinline', '');
+    audio.setAttribute('webkit-playsinline', '');
+    audio.setAttribute('aria-hidden', 'true');
+    audio.style.display = 'none';
+    document.body.appendChild(audio);
     audioRef.current = audio;
 
     audio.onwaiting = () => setIsLoading(true);
@@ -117,12 +139,19 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
     };
     audio.onerror = () => {
-      const activeItem = currentMediaRef.current;
-      // Auto-fallback: if proxy stream failed and we have directDownloadUrl, try direct URL
-      if (activeItem?.directDownloadUrl && audio.src !== activeItem.directDownloadUrl) {
-        console.log('Retrying audio playback with direct URL fallback...');
-        audio.src = activeItem.directDownloadUrl;
+      if (!audio.getAttribute('src')) return; // src cleared intentionally
+      // Auto-fallback to the next candidate source (direct URL <-> proxy)
+      const sources = audioSourcesRef.current;
+      const nextIdx = audioSourceIndexRef.current + 1;
+      if (nextIdx < sources.length) {
+        console.log('Retrying audio playback with fallback source...');
+        audioSourceIndexRef.current = nextIdx;
+        const resumeAt = audio.currentTime || 0;
+        audio.src = sources[nextIdx];
         audio.load();
+        if (resumeAt > 0) {
+          audio.addEventListener('loadedmetadata', () => { audio.currentTime = resumeAt; }, { once: true });
+        }
         audio
           .play()
           .then(() => {
@@ -145,7 +174,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     return () => {
       audio.pause();
-      audio.src = '';
+      audio.removeAttribute('src');
+      audio.remove();
     };
   }, []);
 
@@ -192,9 +222,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setQueueIndex(0);
       playMedia(queue[0], playbackMode);
     } else {
+      wantsPlaybackRef.current = false;
       setIsPlaying(false);
     }
   }, [repeatMode, queueIndex, queue, playbackMode]);
+
+  // Keep the ended-handler ref current so audio/YouTube "ended" events
+  // (which fire while the screen is locked) advance to the next track.
+  useEffect(() => {
+    handleTrackEndedRef.current = handleTrackEnded;
+  }, [handleTrackEnded]);
 
   // Unified Play Media
   const playMedia = useCallback(
@@ -203,6 +240,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setIsLoading(true);
       setCurrentTime(0);
       setCurrentMedia(item);
+      currentMediaRef.current = item;
+      wantsPlaybackRef.current = true;
+      bgResumeAttemptsRef.current = 0;
 
       // Determine appropriate playback mode
       let activeMode: PlaybackMode = requestedMode || playbackMode;
@@ -233,7 +273,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         // Pause any active HTML5 audio
         if (audioRef.current) {
           audioRef.current.pause();
-          audioRef.current.src = '';
+          audioRef.current.removeAttribute('src');
+          audioRef.current.load();
         }
 
         // Set duration if known
@@ -292,6 +333,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               onStateChange: (event: any) => {
                 // 1 = playing, 2 = paused, 0 = ended, 3 = buffering
                 if (event.data === 1) {
+                  bgResumeAttemptsRef.current = 0;
                   setIsPlaying(true);
                   setIsLoading(false);
                   const d = ytPlayerRef.current?.getDuration();
@@ -308,12 +350,23 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                     }
                   }, 400);
                 } else if (event.data === 2) {
+                  // Mobile browsers pause embedded iframes when the tab is hidden or
+                  // the screen locks. If the user didn't pause, try to resume.
+                  if (document.hidden && wantsPlaybackRef.current && bgResumeAttemptsRef.current < 3) {
+                    bgResumeAttemptsRef.current += 1;
+                    setTimeout(() => {
+                      try {
+                        ytPlayerRef.current?.playVideo?.();
+                      } catch {}
+                    }, 150);
+                    return;
+                  }
                   setIsPlaying(false);
                   if (timeUpdateIntervalRef.current) clearInterval(timeUpdateIntervalRef.current);
                 } else if (event.data === 0) {
                   setIsPlaying(false);
                   if (timeUpdateIntervalRef.current) clearInterval(timeUpdateIntervalRef.current);
-                  handleTrackEnded();
+                  handleTrackEndedRef.current();
                 } else if (event.data === 3) {
                   setIsLoading(true);
                 }
@@ -343,13 +396,30 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           setDuration(item.duration);
         }
 
-        const audioSrc = item.authorizedAudioUrl || item.directDownloadUrl;
+        // Prefer the original HTTPS file URL: the browser streams it directly with
+        // range requests, so playback keeps going while the screen is locked.
+        // The /api/stream proxy runs as a Vercel serverless function with an
+        // execution time limit, which cuts long tracks off mid-play (especially
+        // in background, when the browser fetches more data later). Keep it as
+        // a fallback for non-HTTPS / blocked sources.
+        const candidates: string[] = [];
+        const direct = item.directDownloadUrl;
+        const directIsSafe =
+          !!direct && (direct.startsWith('https://') || window.location.protocol === 'http:');
+        if (directIsSafe && direct) candidates.push(direct);
+        if (item.authorizedAudioUrl) candidates.push(item.authorizedAudioUrl);
+        if (direct && !candidates.includes(direct)) candidates.push(direct);
+        audioSourcesRef.current = candidates;
+        audioSourceIndexRef.current = 0;
+        const audioSrc = candidates[0];
 
         if (audioRef.current && audioSrc) {
-          audioRef.current.src = audioSrc;
-          audioRef.current.volume = isMuted ? 0 : volume;
-          audioRef.current.playbackRate = playbackRate;
-          audioRef.current
+          const audio = audioRef.current;
+          audio.src = audioSrc;
+          audio.volume = volume;
+          audio.muted = isMuted;
+          audio.playbackRate = playbackRate;
+          audio
             .play()
             .then(() => {
               setIsPlaying(true);
@@ -357,23 +427,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             })
             .catch((err) => {
               console.warn('Direct audio play rejected:', err);
-              // Immediate fallback retry with directDownloadUrl if initial src was proxy
-              if (item.directDownloadUrl && audioRef.current && audioRef.current.src !== item.directDownloadUrl) {
-                audioRef.current.src = item.directDownloadUrl;
-                audioRef.current
-                  .play()
-                  .then(() => {
-                    setIsPlaying(true);
-                    setIsLoading(false);
-                  })
-                  .catch(() => {
-                    setIsLoading(false);
-                    setError('Autoplay was prevented by browser. Click Play to listen.');
-                  });
-              } else {
+              if (err?.name === 'NotAllowedError') {
+                wantsPlaybackRef.current = false;
                 setIsLoading(false);
                 setError('Autoplay was prevented by browser. Click Play to listen.');
               }
+              // Other errors (e.g. source failures) are handled by audio.onerror fallback.
             });
         } else if (item.authorizedVideoUrl) {
           // Direct video playback
@@ -388,32 +447,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [playbackMode, volume, isMuted, playbackRate, handleTrackEnded]
   );
 
-  const togglePlayPause = () => {
-    if (!currentMedia) return;
-
-    if (currentMedia.provider === 'youtube') {
-      if (ytPlayerRef.current) {
-        if (isPlaying) {
-          ytPlayerRef.current.pauseVideo();
-          setIsPlaying(false);
-        } else {
-          ytPlayerRef.current.playVideo();
-          setIsPlaying(true);
-        }
-      }
-    } else if (audioRef.current) {
-      if (isPlaying) {
-        audioRef.current.pause();
-        setIsPlaying(false);
-      } else {
-        audioRef.current.play().catch(console.warn);
-        setIsPlaying(true);
-      }
-    }
-  };
-
   const pause = () => {
-    if (currentMedia?.provider === 'youtube') {
+    wantsPlaybackRef.current = false;
+    if (currentMediaRef.current?.provider === 'youtube') {
       ytPlayerRef.current?.pauseVideo?.();
     } else {
       audioRef.current?.pause();
@@ -422,7 +458,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const resume = () => {
-    if (currentMedia?.provider === 'youtube') {
+    wantsPlaybackRef.current = true;
+    bgResumeAttemptsRef.current = 0;
+    if (currentMediaRef.current?.provider === 'youtube') {
       ytPlayerRef.current?.playVideo?.();
     } else {
       audioRef.current?.play()?.catch(console.warn);
@@ -430,9 +468,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setIsPlaying(true);
   };
 
+  const togglePlayPause = () => {
+    if (!currentMedia) return;
+    if (isPlaying) pause();
+    else resume();
+  };
+
   const seekTo = (seconds: number) => {
     setCurrentTime(seconds);
-    if (currentMedia?.provider === 'youtube') {
+    if (currentMediaRef.current?.provider === 'youtube') {
       if (ytPlayerRef.current?.seekTo) {
         ytPlayerRef.current.seekTo(seconds, true);
       }
@@ -582,6 +626,156 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     storage.clearHistory();
     setHistory([]);
   };
+
+  // Always expose the latest controls to long-lived callbacks.
+  controlsRef.current = { resume, pause, nextTrack, prevTrack, seekTo };
+
+  const getActualPosition = (): number => {
+    if (currentMediaRef.current?.provider === 'youtube') {
+      const t = ytPlayerRef.current?.getCurrentTime?.();
+      return typeof t === 'number' && !isNaN(t) ? t : 0;
+    }
+    return audioRef.current?.currentTime || 0;
+  };
+
+  // ---------------------------------------------------------------------------
+  // Media Session API: lock-screen / notification controls. Registering a media
+  // session is what lets mobile OSes treat the page as an active media player
+  // and keep it running while the screen is locked or the browser minimized.
+  // ---------------------------------------------------------------------------
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    const handlers: [MediaSessionAction, MediaSessionActionHandler][] = [
+      ['play', () => controlsRef.current?.resume()],
+      ['pause', () => controlsRef.current?.pause()],
+      ['stop', () => controlsRef.current?.pause()],
+      ['nexttrack', () => controlsRef.current?.nextTrack()],
+      ['previoustrack', () => controlsRef.current?.prevTrack()],
+      [
+        'seekbackward',
+        (d) => controlsRef.current?.seekTo(Math.max(0, getActualPosition() - (d.seekOffset || 10))),
+      ],
+      ['seekforward', (d) => controlsRef.current?.seekTo(getActualPosition() + (d.seekOffset || 10))],
+      [
+        'seekto',
+        (d) => {
+          if (typeof d.seekTime === 'number') controlsRef.current?.seekTo(d.seekTime);
+        },
+      ],
+    ];
+    for (const [action, handler] of handlers) {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        // Action not supported by this browser
+      }
+    }
+    return () => {
+      for (const [action] of handlers) {
+        try {
+          ms.setActionHandler(action, null);
+        } catch {}
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+    if (!currentMedia) {
+      navigator.mediaSession.metadata = null;
+      return;
+    }
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: currentMedia.title,
+        artist: currentMedia.creator,
+        album: currentMedia.providerName,
+        artwork: currentMedia.thumbnail
+          ? [
+              { src: currentMedia.thumbnail, sizes: '512x512' },
+              { src: currentMedia.thumbnail, sizes: '256x256' },
+            ]
+          : [],
+      });
+    } catch {}
+  }, [currentMedia]);
+
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+    navigator.mediaSession.playbackState = currentMedia ? (isPlaying ? 'playing' : 'paused') : 'none';
+  }, [isPlaying, currentMedia]);
+
+  // Keep the lock-screen progress bar accurate (updated on meaningful changes only).
+  useEffect(() => {
+    if (!('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return;
+    if (!currentMedia || !duration || !isFinite(duration)) return;
+    try {
+      navigator.mediaSession.setPositionState({
+        duration,
+        playbackRate: playbackRate || 1,
+        position: Math.min(Math.max(0, getActualPosition()), duration),
+      });
+    } catch {}
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentMedia, duration, playbackRate, isPlaying, Math.floor(currentTime / 10)]);
+
+  // ---------------------------------------------------------------------------
+  // Background / foreground transitions
+  // ---------------------------------------------------------------------------
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      const item = currentMediaRef.current;
+      if (!item) return;
+
+      if (document.hidden) {
+        // Some mobile browsers pause embedded YouTube when the tab is hidden.
+        // Nudge it to keep going if the user wanted playback.
+        if (item.provider === 'youtube' && wantsPlaybackRef.current) {
+          setTimeout(() => {
+            try {
+              const state = ytPlayerRef.current?.getPlayerState?.();
+              if (state === 2 || state === -1 || state === 5) ytPlayerRef.current?.playVideo?.();
+            } catch {}
+          }, 300);
+        }
+        return;
+      }
+
+      // Back in foreground: re-sync UI with the real media state (timers and
+      // React updates may have been throttled/suspended while hidden).
+      bgResumeAttemptsRef.current = 0;
+      if (item.provider === 'youtube') {
+        try {
+          const state = ytPlayerRef.current?.getPlayerState?.();
+          if (state === 2 && wantsPlaybackRef.current) {
+            ytPlayerRef.current?.playVideo?.();
+          } else if (typeof state === 'number') {
+            setIsPlaying(state === 1);
+          }
+          const t = ytPlayerRef.current?.getCurrentTime?.();
+          if (typeof t === 'number' && !isNaN(t)) setCurrentTime(t);
+        } catch {}
+      } else if (audioRef.current) {
+        const audio = audioRef.current;
+        setIsPlaying(!audio.paused && !audio.ended);
+        setCurrentTime(audio.currentTime || 0);
+        if (audio.duration && isFinite(audio.duration)) setDuration(audio.duration);
+      }
+    };
+
+    // pageshow handles iOS bfcache restores after the app was backgrounded.
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) onVisibilityChange();
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pageshow', onPageShow);
+    };
+  }, []);
 
   return (
     <PlayerContext.Provider
